@@ -44,7 +44,7 @@ DT.AMMO_WARN, DT.AMMO_BAD = 200, 50
 
 -- Test mode values, picked so every warning color shows at once.
 DT.SAMPLE = { money = 1234567, durability = 18, bagsFree = 3, bagsTotal = 80, friends = 4, guild = 17,
-              fps = 120, ms = 38, xp = 64, x = 45.2, y = 61.8, ammo = 140 }
+              fps = 120, ms = 38, xp = 64, xpRate = 14100, x = 45.2, y = 61.8, ammo = 140 }
 
 local function sample()
     return DUI.testMode == true and DUI.TestPartShown("datatexts")
@@ -234,6 +234,12 @@ function DT.FormatClock(h, m, twentyFour, s)
     return string.format("%d:%02d%s %s", h12, m, sec, h >= 12 and (TIMEMANAGER_PM or "PM") or (TIMEMANAGER_AM or "AM"))
 end
 
+-- XP this level and the level's max, for the tooltips (the sample's 64%).
+function DT.ReadXPAmounts()
+    if sample() then return 768, 1200 end
+    return num(call(_G.UnitXP, "player")), num(call(_G.UnitXPMax, "player"))
+end
+
 -- Percent through the level, or nil at the level cap.
 function DT.ReadXP()
     if sample() then return DT.SAMPLE.xp end
@@ -241,6 +247,65 @@ function DT.ReadXP()
     local cur, max = num(call(_G.UnitXP, "player")), num(call(_G.UnitXPMax, "player"))
     if max <= 0 then return nil end
     return math.floor(cur / max * 100)
+end
+
+-- Experience per hour, the session's average. Counted from login whether or
+-- not a slot shows it, so slotting it later still has the whole session. A
+-- level up counts the rest of the old level plus the start of the new one.
+-- The first minute counts as XP_RATE_MIN, so one kill right after login
+-- doesn't read as a huge rate. A click starts the count over.
+DT.XP_RATE_MIN = 60
+
+-- The session is kept in the character's saved table, so a /reload goes on
+-- counting. Logging in starts a new one (DT.Build). So does a session that
+-- began after the game's clock says now, which means the computer restarted.
+local function xpSession()
+    local c = DUI.DB.Character()
+    local s = c.xpSession
+    if type(s) == "table" and not (type(s.start) == "number" and s.start <= GetTime()) then
+        s, c.xpSession = nil, nil
+    end
+    return s, c
+end
+
+-- A level up shows as less XP than before, or as a higher level when one
+-- turn-in is worth more than the whole level. The level's max is taken only
+-- then: the game can report the new max a moment before the new XP, and that
+-- max must not be used for what was left of the old level.
+function DT.XPSeen()
+    if call(_G.IsPlayerAtEffectiveMaxLevel) == true then return end
+    local cur, max = known(call(_G.UnitXP, "player")), known(call(_G.UnitXPMax, "player"))
+    if type(cur) ~= "number" or type(max) ~= "number" or max <= 0 then return end
+    local level = known(call(_G.UnitLevel, "player"))
+    if type(level) ~= "number" then level = nil end
+    local s, c = xpSession()
+    if not s then
+        c.xpSession = { start = GetTime(), gained = 0, cur = cur, max = max, level = level }
+        return
+    end
+    if cur < s.cur or (level and s.level and level > s.level) then
+        s.gained = s.gained + math.max(0, s.max - s.cur) + cur
+        s.max, s.level = max, level or s.level
+    else
+        s.gained = s.gained + cur - s.cur
+    end
+    s.cur = cur
+end
+
+function DT.XPReset()
+    local _, c = xpSession()
+    c.xpSession = nil
+    DT.XPSeen()
+end
+
+-- XP an hour, XP gained, seconds counted. Nil at the level cap or before
+-- anything is counted.
+function DT.ReadXPRate()
+    if sample() then return DT.SAMPLE.xpRate, DT.SAMPLE.xpRate / 2, 1800 end
+    local s = xpSession()
+    if not s or call(_G.IsPlayerAtEffectiveMaxLevel) == true then return nil end
+    local spent = GetTime() - s.start
+    return s.gained / math.max(spent, DT.XP_RATE_MIN) * 3600, s.gained, spent
 end
 
 function DT.ReadLocation()
@@ -1310,12 +1375,40 @@ DT.TEXTS = {
             tipTitle(L["Experience"])
             local pct = DT.ReadXP()
             if not pct then hint(L["At the level cap."]) return end
-            local cur, max = num(call(_G.UnitXP, "player")), num(call(_G.UnitXPMax, "player"))
-            if sample() then cur, max = 768, 1200 end
+            local cur, max = DT.ReadXPAmounts()
             line(L["This level"], thousands(cur) .. " / " .. thousands(max) .. " (" .. pct .. "%)")
             line(L["To go"], thousands(math.max(0, max - cur)))
             local rested = call(_G.GetXPExhaustion)
             if type(rested) == "number" and rested > 0 then line(L["Rested"], thousands(rested)) end
+        end },
+    -- Polled as well, since the rate falls while nothing is gained. DT.Build
+    -- counts the XP, from PLAYER_XP_UPDATE only; these events just redraw.
+    xprate = { name = "Experience per hour", events = { "PLAYER_XP_UPDATE", "PLAYER_LEVEL_UP" }, poll = true,
+        icon = "xp",   -- the experience text's art
+        text = function()
+            local rate = DT.ReadXPRate()
+            local v = value(rate and ns.Meter.Short(rate) or "-")   -- 12345 as "12.3K"
+            return v .. word(" " .. L["XP/h"]), v .. word(L["/h"])
+        end,
+        tip = function()
+            tipTitle(L["Experience per hour"])
+            local rate, gained, spent = DT.ReadXPRate()
+            if not rate then
+                if DT.ReadXP() then line(L["Per hour"], "-") else hint(L["At the level cap."]) end
+                return
+            end
+            line(L["Per hour"], thousands(rate))
+            line(L["This session"], thousands(gained))
+            line(L["Counted for"], DT.Long(spent))
+            local cur, max = DT.ReadXPAmounts()
+            line(L["Level up in"], rate > 0 and DT.Long(math.max(0, max - cur) / rate * 3600) or "-")
+            gap()
+            hint(L["Click: start over"])
+        end,
+        click = function(button)
+            if button == "RightButton" then return end
+            DT.XPReset()
+            DT.Redraw("xprate")
         end },
     location = { name = "Location", events = { "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "ZONE_CHANGED_NEW_AREA" },
         text = function()
@@ -1595,7 +1688,7 @@ DT.TEXTS = {
         end,
         tip = setsTip, click = setsClick },
 }
-DT.ORDER = { "gold", "durability", "bags", "social", "friends", "guild", "system", "time", "xp", "location", "coords",
+DT.ORDER = { "gold", "durability", "bags", "social", "friends", "guild", "system", "time", "xp", "xprate", "location", "coords",
              "combat", "volume", "ilvl", "played", "professions", "hearth",
              "crit", "ap", "sp", "hit", "shards", "ammo", "speed", "equipset" }
 DT.NAMES = {}
@@ -2054,7 +2147,7 @@ function DT.New(S, opts)
             return
         end
         s.icon:SetTexCoord(0, 1, 0, 1)
-        s.icon:SetTexture(DUI.MEDIA .. "ui-data-" .. s.key .. ".png")
+        s.icon:SetTexture(DUI.MEDIA .. "ui-data-" .. (t.icon or s.key) .. ".png")
         s.icon:SetVertexColor(DT.Ink(s))
     end
 
@@ -2130,17 +2223,22 @@ function DT.Build(parent, mod)
     -- Save gold even when the gold text isn't shown, so the tooltip has
     -- every character once it is.
     DUI.RegisterEvent("PLAYER_MONEY", DT.SaveMoney)
+    -- Count experience from login too, for the same reason.
+    DUI.RegisterEvent("PLAYER_XP_UPDATE", DT.XPSeen)
     if ns.Broker then
         ns.Broker.Watch()
         ns.Broker.TakePlugins()
         ns.Broker.TakePanels()
     end
-    DUI.RegisterEvent("PLAYER_ENTERING_WORLD", function()
+    DUI.RegisterEvent("PLAYER_ENTERING_WORLD", function(_, isInitialLogin)
         if ns.Broker then ns.Broker.Watch() end
         DT.SaveMoney()
+        -- A new login starts the experience count over; a /reload goes on.
+        if isInitialLogin == true then DT.XPReset() else DT.XPSeen() end
         DT.Update()
     end)
     DT.SaveMoney()
+    DT.XPSeen()
 end
 
 -- What a painter is told about a slot: its text's key, and the color

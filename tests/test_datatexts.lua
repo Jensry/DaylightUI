@@ -1543,6 +1543,126 @@ T.test("data texts: time played asks the game once, the chat windows skip that a
     _G.RequestTimePlayed, _G.ChatFrame1 = nil, nil
 end)
 
+T.test("data texts: experience per hour counts the session from login, level ups included", function()
+    local xp = { 300, 1200 }
+    local DUI = login(nil, function()
+        _G.UnitXP = function() return xp[1] end
+        _G.UnitXPMax = function() return xp[2] end
+    end)
+    local function gain(cur, max, after)
+        stub.Advance(after)
+        xp[1], xp[2] = cur, max or xp[2]
+        stub.FireEvent("PLAYER_XP_UPDATE", "player")
+    end
+    -- Gained before the text is slotted, so it still counts.
+    gain(900, nil, 600)
+    DUI:Set("InfoPanel", "data.slot4", "xprate")
+    stub.RunTimers()
+    measureLikeTheGame()
+    T.eq(shown()[4], "3.6K XP/h", "600 XP in ten minutes")
+    -- The rest of the old level (300) and the start of the new one (100).
+    gain(100, 1500, 600)
+    DT().Update(true)
+    T.eq(shown()[4], "3K XP/h", "1,000 XP in twenty minutes")
+    hover(4)
+    local tip = tipText()
+    T.truthy(tip:find("This session | 1,000", 1, true), tip)
+    T.truthy(tip:find("Counted for | 20m", 1, true), tip)
+    T.truthy(tip:find("Level up in | 28m", 1, true), "1,400 to go at 3,000 an hour: " .. tip)
+    -- A click starts over; a gain right after counts as a minute, not seconds.
+    local s = DT().slots[4]
+    s:GetScript("OnClick")(s, "LeftButton")
+    T.eq(shown()[4], "0 XP/h", "started over")
+    gain(200, nil, 10)
+    DT().Update(true)
+    T.eq(shown()[4], "6K XP/h", "100 XP counted over a minute, not ten seconds")
+    -- At the level cap there is nothing to count.
+    _G.IsPlayerAtEffectiveMaxLevel = function() return true end
+    DT().Update(true)
+    T.eq(shown()[4], "- XP/h")
+    hover(4)
+    T.truthy(tipText():find("At the level cap.", 1, true), tipText())
+end)
+
+-- The player's XP, XP to level and level, read from `p` so a test can change
+-- them between events.
+local function xpPlayer(p)
+    return function()
+        _G.UnitXP = function() return p.cur end
+        _G.UnitXPMax = function() return p.max end
+        local level = _G.UnitLevel
+        _G.UnitLevel = function(u) if u == "player" then return p.level end return level(u) end
+    end
+end
+
+T.test("data texts: experience per hour counts a level up once, whatever the game reports first", function()
+    local p = { cur = 1150, max = 1200, level = 10 }
+    local DUI = login(nil, xpPlayer(p))
+    DUI:Set("InfoPanel", "data.slot4", "xprate")
+    stub.RunTimers()
+    measureLikeTheGame()
+    -- The level up can come with the new level's max but the old XP still read.
+    stub.Advance(600)
+    p.max = 1500
+    stub.FireEvent("PLAYER_LEVEL_UP", 11)
+    stub.FireEvent("PLAYER_XP_UPDATE", "player")
+    p.cur, p.level = 100, 11
+    stub.FireEvent("PLAYER_XP_UPDATE", "player")
+    hover(4)
+    T.truthy(tipText():find("This session | 150", 1, true), "the last 50 of level 10 and 100 of 11: " .. tipText())
+    -- One turn-in worth more than the whole level: the XP read is higher than
+    -- before, but the level says it went round.
+    p.cur, p.max, p.level = 200, 1800, 12
+    stub.FireEvent("PLAYER_XP_UPDATE", "player")
+    hover(4)
+    T.truthy(tipText():find("This session | 1,750", 1, true), "1,400 to finish 11, then 200: " .. tipText())
+end)
+
+T.test("data texts: experience per hour keeps counting through a reload; a new login starts over", function()
+    local p = { cur = 300, max = 1200, level = 10 }
+    local DUI = login(nil, xpPlayer(p))
+    DUI:Set("InfoPanel", "data.slot4", "xprate")
+    stub.RunTimers()
+    stub.Advance(600)
+    p.cur = 900
+    stub.FireEvent("PLAYER_XP_UPDATE", "player")
+    -- A /reload: the saved table as it was, loaded again. The game's clock
+    -- runs on through it; the fake one starts over at each load.
+    stub.FireEvent("PLAYER_LOGOUT")
+    local saved, now = DaylightUIDB, GetTime()
+    login(nil, function()
+        DaylightUIDB = saved
+        stub.SetTime(nil, now)
+        xpPlayer(p)()
+    end)
+    stub.FireEvent("PLAYER_ENTERING_WORLD", false, true)
+    stub.RunTimers()
+    measureLikeTheGame()
+    T.eq(shown()[4], "3.6K XP/h", "the 600 XP from before the reload still count")
+    -- Logging in again (not a reload) is a new session.
+    stub.FireEvent("PLAYER_LOGOUT")
+    saved, now = DaylightUIDB, GetTime()
+    login(nil, function()
+        DaylightUIDB = saved
+        stub.SetTime(nil, now)
+        xpPlayer(p)()
+    end)
+    stub.FireEvent("PLAYER_ENTERING_WORLD", true, false)
+    stub.RunTimers()
+    measureLikeTheGame()
+    T.eq(shown()[4], "0 XP/h", "started over at login")
+end)
+
+T.test("data bar: experience per hour wears the experience text's icon", function()
+    local DUI = login()
+    barOn(DUI)
+    barOn(DUI, "databar.right1", "xprate")
+    local s = bar().right.slots[1]
+    T.truthy(s.icon:IsShown())
+    T.truthy(tostring(s.icon:GetTexture()):find("ui-data-xp.png", 1, true), tostring(s.icon:GetTexture()))
+    T.eq(plain(s.text:GetText()), "0/h", "no label on the bar by default: the short text keeps its unit")
+end)
+
 T.test("data texts: professions show the primaries' skill; a click opens the last used, a right-click picks", function()
     local opened = {}
     local DUI = login(nil, function()
